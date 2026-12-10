@@ -71,12 +71,69 @@ class ControllerTest(unittest.TestCase):
         ctl.tap(pd.KEY_RIGHT)
         self.assertEqual(cmds, ['start', 'stop'])
 
-    def test_slow_taps_do_not_start(self):
+    def test_slow_taps_each_send_and_never_start(self):
         ctl, cmds, _, _, clock = make_controller()
         ctl.set_mode(True)
         for _ in range(3):
             ctl.tap(pd.KEY_RIGHT)
             clock.t += 0.8                  # longer than TAP_GAP
+        ctl.tick()
+        self.assertEqual(cmds, ['send', 'send', 'send'])
+
+    def test_single_tap_sends_once_the_gap_passes(self):
+        ctl, cmds, _, _, clock = make_controller()
+        ctl.set_mode(True)
+        ctl.tap(pd.KEY_RIGHT)
+        self.assertEqual(ctl.deadline(), clock.t + pd.TAP_GAP)
+        clock.t += 0.3
+        ctl.tick()
+        self.assertEqual(cmds, [])          # could still become a triple-tap
+        clock.t += 0.5
+        ctl.tick()
+        self.assertEqual(cmds, ['send'])
+        self.assertIsNone(ctl.deadline())
+
+    def test_double_tap_does_nothing(self):
+        ctl, cmds, _, _, clock = make_controller()
+        ctl.set_mode(True)
+        ctl.tap(pd.KEY_RIGHT)
+        clock.t += 0.2
+        ctl.tap(pd.KEY_RIGHT)
+        clock.t += 1
+        ctl.tick()
+        self.assertEqual(cmds, [])
+
+    def test_tap_then_hold_talks_without_sending(self):
+        ctl, cmds, _, _, clock = make_controller()
+        ctl.set_mode(True)
+        ctl.tap(pd.KEY_RIGHT)
+        clock.t += 0.3
+        ctl.holds({pd.NEXT_HOLD})
+        clock.t += 2
+        ctl.tick()
+        ctl.holds(set())
+        self.assertEqual(cmds, ['start', 'stop'])
+
+    def test_tap_after_hands_free_stop_sends(self):
+        ctl, cmds, _, _, clock = make_controller()
+        ctl.set_mode(True)
+        for _ in range(3):
+            ctl.tap(pd.KEY_RIGHT)
+        clock.t += 5
+        ctl.tap(pd.KEY_RIGHT)               # stops hands-free
+        clock.t += 2
+        ctl.tap(pd.KEY_RIGHT)               # then send
+        clock.t += 1
+        ctl.tick()
+        self.assertEqual(cmds, ['start', 'stop', 'send'])
+
+    def test_switching_mode_drops_a_pending_send(self):
+        ctl, cmds, _, _, clock = make_controller()
+        ctl.set_mode(True)
+        ctl.tap(pd.KEY_RIGHT)
+        ctl.holds({pd.BACK_HOLD})
+        clock.t += 1
+        ctl.tick()
         self.assertEqual(cmds, [])
 
     def test_hold_during_hands_free_stops_it(self):
@@ -103,6 +160,47 @@ class ControllerTest(unittest.TestCase):
         ctl.holds({pd.BACK_HOLD})           # switch to slides mid hands-free
         self.assertEqual(cmds, ['start', 'cancel', 'start', 'stop'])
         self.assertFalse(ctl.dictation)
+
+
+class SendTest(unittest.TestCase):
+    def test_hex_busy(self):
+        busy = '{"version":4,"status":"ok","recording":{"state":"transcribing"}}'
+        nested = '{"status":"ok","data":{"dictations":[{"phase":"Pasting"}]}}'
+        idle = '{"version":4,"status":"ok","recording":{"state":"idle"}}'
+        error = '{"version":4,"status":"error","code":"not-running"}'
+        self.assertTrue(pd.hex_busy(busy))
+        self.assertTrue(pd.hex_busy(nested))
+        self.assertFalse(pd.hex_busy(idle))
+        self.assertFalse(pd.hex_busy(error))
+        self.assertFalse(pd.hex_busy(''))
+        self.assertFalse(pd.hex_busy('not json'))
+
+    def test_send_waits_for_hex_then_presses_enter_once(self):
+        replies = iter(['{"recording":{"state":"recording"}}',
+                        '{"recording":{"state":"transcribing"}}',
+                        '{"recording":{"state":"idle"}}'])
+        presses = []
+
+        class Keyboard:
+            def press_enter(self):
+                presses.append(1)
+
+        sleeps = []
+        pd.send(Keyboard(), status=lambda: next(replies), sleep=sleeps.append)
+        self.assertEqual(presses, [1])
+        self.assertEqual(sleeps, [0.1, 0.1, 0.15])
+
+    def test_send_without_keyboard_does_nothing(self):
+        pd.send(None, status=lambda: self.fail('should not ask Hex'))
+
+    def test_virtual_keyboard_writes_enter_down_and_up(self):
+        r, w = os.pipe()
+        pd.VirtualKeyboard(w).press_enter()
+        events = list(struct.iter_unpack('llHHi', os.read(r, 4096)))
+        self.assertEqual([e[2:] for e in events],
+                         [(1, 28, 1), (0, 0, 0), (1, 28, 0), (0, 0, 0)])
+        os.close(r)
+        os.close(w)
 
 
 class ParseTest(unittest.TestCase):
@@ -138,6 +236,15 @@ class FakePresenter(threading.Thread):
 
     def send(self, report):
         self.dev.send(bytes(report).ljust(20 if report[0] == 0x11 else 7, b'\0'))
+
+    def close(self):
+        try:
+            self.dev.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.join(2)
+        self.dev.close()
+        self.host.close()
 
     def run(self):
         while True:
@@ -175,6 +282,7 @@ class FakePresenter(threading.Thread):
 class HidppTest(unittest.TestCase):
     def test_claim_diverts_both_holds(self):
         dev = FakePresenter()
+        self.addCleanup(dev.close)
         hid = pd.Hidpp(dev.host.fileno())
         self.assertEqual(hid.claim_holds(), FI)
         self.assertEqual(dev.diverted, {0xDA: pd.DIVERT, 0xDC: pd.DIVERT})
@@ -182,17 +290,22 @@ class HidppTest(unittest.TestCase):
         self.assertEqual(dev.diverted, {0xDA: pd.UNDIVERT, 0xDC: pd.UNDIVERT})
 
     def test_asleep_raises(self):
-        hid = pd.Hidpp(FakePresenter(asleep=True).host.fileno())
+        dev = FakePresenter(asleep=True)
+        self.addCleanup(dev.close)
+        hid = pd.Hidpp(dev.host.fileno())
         with self.assertRaisesRegex(pd.HidppError, '0x09'):
             hid.claim_holds()
 
     def test_hidpp2_error(self):
-        hid = pd.Hidpp(FakePresenter().host.fileno())
+        dev = FakePresenter()
+        self.addCleanup(dev.close)
+        hid = pd.Hidpp(dev.host.fileno())
         with self.assertRaisesRegex(pd.HidppError, '0x07'):
             hid.request(FI, 9)
 
     def test_events_during_a_request_are_kept(self):
         dev = FakePresenter()
+        self.addCleanup(dev.close)
         event = [0x11, 1, FI, 0x00, 0x00, 0xDA]
         dev.send(event)                     # arrives before the reply
         hid = pd.Hidpp(dev.host.fileno())
@@ -201,9 +314,10 @@ class HidppTest(unittest.TestCase):
 
     def test_no_reply_times_out(self):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        hid = pd.Hidpp(a.fileno())
-        with self.assertRaisesRegex(pd.HidppError, 'no reply'):
-            hid.request(0, 0, b'\x1b\x04', timeout=0.1)
+        with a, b:
+            hid = pd.Hidpp(a.fileno())
+            with self.assertRaisesRegex(pd.HidppError, 'no reply'):
+                hid.request(0, 0, b'\x1b\x04', timeout=0.1)
 
 
 def key_event(code, value):
@@ -238,6 +352,7 @@ class SessionTest(unittest.TestCase):
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
         self.assertEqual([str(e) for e in self.errors], ['device closed'])
+        self.dev.close()
         for fd in (self.kbd_r, self.kbd_w, self.wake_r, self.wake_w):
             os.close(fd)
 
@@ -270,6 +385,10 @@ class SessionTest(unittest.TestCase):
         self.wait_for(lambda: self.cmds == ['start', 'stop', 'start'])
         os.write(self.kbd_w, key_event(pd.KEY_LEFT, 1))
         self.wait_for(lambda: self.cmds[-1] == 'cancel')
+        os.write(self.kbd_w, key_event(pd.KEY_RIGHT, 1))   # a lone tap sends,
+        time.sleep(pd.TAP_GAP / 2)                         # but only after the gap
+        self.assertEqual(self.cmds[-1], 'cancel')
+        self.wait_for(lambda: self.cmds[-1] == 'send')
         self.toggles.append(1)                  # `presenter-dictation toggle` (SIGUSR1)
         os.write(self.wake_w, b'\0')
         self.wait_for(lambda: self.grabs == [True, False])
@@ -286,6 +405,7 @@ class SessionTest(unittest.TestCase):
 class SessionAsleepTest(unittest.TestCase):
     def test_retries_then_claims_on_link_up(self):
         dev = FakePresenter(asleep=True)
+        self.addCleanup(dev.close)
         wake_r, _ = os.pipe()
         kbd_r, _ = os.pipe()
         ctl = pd.Controller(lambda c: None, lambda d: None)

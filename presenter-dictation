@@ -2,8 +2,9 @@
 """Use a Logitech Spotlight presenter as a push-to-talk button for Hex dictation.
 
 Slides mode (the default): the presenter works as usual.
-Dictation mode: hold Next to talk; triple-tap Next for hands-free and tap it
-again to stop; tap Back to cancel. Hold Back to switch modes.
+Dictation mode: hold Next to talk; tap Next to send (press Enter); triple-tap
+Next for hands-free and tap it again to stop; tap Back to cancel. Hold Back to
+switch modes.
 
   presenter-dictation run     the service (systemd user unit presenter-dictation)
   presenter-dictation toggle  switch modes from a keyboard shortcut or terminal
@@ -13,9 +14,11 @@ The presenter reports a short press as an arrow key on its keyboard interface,
 and a long press as a HID++ control that sends nothing unless software claims
 it. This claims Next-hold and Back-hold (HID++ 2.0 feature 0x1b04) to get real
 press and release events, and grabs the arrow keys only in dictation mode.
+Enter comes from a virtual keyboard (uinput), once Hex has finished pasting.
 """
 import fcntl
 import glob
+import json
 import os
 import queue
 import select
@@ -32,11 +35,17 @@ SW = 0x0A                           # our HID++ software id; 0 marks device even
 REPROG = 0x1B04                     # HID++ 2.0 feature: reprogrammable controls v4
 NEXT_HOLD, BACK_HOLD = 0x00DA, 0x00DC
 DIVERT, UNDIVERT = 0x33, 0x22       # divert + raw XY, each with its "valid" bit
-KEY_LEFT, KEY_RIGHT = 105, 106
+KEY_LEFT, KEY_RIGHT, KEY_ENTER = 105, 106, 28
+EV_SYN, EV_KEY = 0, 1
 EVIOCGRAB = 0x40044590
-TAP_GAP = 0.6           # most seconds between the taps of a triple-tap
+UI_SET_EVBIT, UI_SET_KEYBIT = 0x40045564, 0x40045565
+UI_DEV_SETUP, UI_DEV_CREATE = 0x405C5503, 0x5501
+TAP_GAP = 0.6           # most seconds between taps of one multi-tap
 HANDS_FREE_TAPS = 3
 TAP_GUARD = 1.0         # Next taps this soon after hands-free starts are ignored
+SEND_WAIT = 10          # longest wait (s) for Hex to finish pasting before Enter
+HEX_BUSY = {'recording', 'transcribing', 'processing', 'pasting', 'starting', 'stopping',
+            'finishing'}
 RECLAIM_AFTER = 300     # re-send the claim on activity if older than this (s)
 SERVICE = 'presenter-dictation.service'
 CONTROL_NAMES = {0xD9: 'Next', 0xDA: 'Next hold', 0xDB: 'Back', 0xDC: 'Back hold'}
@@ -132,6 +141,7 @@ class Controller:
         log(f'mode: {"dictation" if dictation else "slides"}')
 
     def holds(self, held):
+        self.tick()
         pressed, released = held - self.held, self.held - held
         self.held = held
         if BACK_HOLD in pressed:
@@ -150,6 +160,7 @@ class Controller:
             self.recording = None
 
     def tap(self, code):
+        self.tick()
         now = self.clock()
         if code == KEY_LEFT:
             if self.recording:
@@ -162,11 +173,22 @@ class Controller:
                     self.hex('stop')
                     self.recording = None
                 return
-            self.taps = self.taps + 1 if now - self.last_tap <= TAP_GAP else 1
+            self.taps += 1
             self.last_tap = now
             if self.taps >= HANDS_FREE_TAPS and self.recording is None:
                 self.hex('start')
                 self.recording, self.free_since, self.taps = 'free', now, 0
+
+    def deadline(self):
+        """When the pending taps resolve (monotonic time), or None."""
+        return self.last_tap + TAP_GAP if self.taps else None
+
+    def tick(self):
+        """Resolve taps once no other tap followed: a lone tap sends, two do nothing."""
+        if self.taps and self.clock() - self.last_tap > TAP_GAP:
+            if self.taps == 1 and self.dictation and self.recording is None:
+                self.hex('send')
+            self.taps = 0
 
 
 def find_hidraw():
@@ -203,8 +225,8 @@ def grab(fd, on):
 def notify(dictation):
     if dictation:
         title = 'Presenter: dictation'
-        body = ('Hold Next to talk. Triple-tap Next for hands-free, tap again to stop. '
-                'Tap Back to cancel. Hold Back for slides.')
+        body = ('Hold Next to talk, tap Next to send. Triple-tap Next for hands-free, '
+                'tap again to stop. Tap Back to cancel. Hold Back for slides.')
     else:
         title, body = 'Presenter: slides', 'Next and Back change slides. Hold Back for dictation.'
     try:
@@ -214,11 +236,86 @@ def notify(dictation):
         log(f'notify-send: {e}')
 
 
-def hex_worker(jobs):
-    """Run Hex commands one at a time, so a stop never overtakes its start."""
+class VirtualKeyboard:
+    """A uinput keyboard for pressing Enter; GNOME treats it as a real keyboard."""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    @classmethod
+    def create(cls, path='/dev/uinput'):
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        for code in range(1, 32):           # Esc..S: enough for udev to call it a keyboard
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        name = b'presenter-dictation keyboard'
+        fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack('4H80sI', 0x06, 0, 0, 1, name, 0))
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        return cls(fd)
+
+    def press_enter(self):
+        for value in (1, 0):
+            os.write(self.fd, struct.pack('llHHi', 0, 0, EV_KEY, KEY_ENTER, value)
+                     + struct.pack('llHHi', 0, 0, EV_SYN, 0, 0))
+
+
+def hex_busy(status_json):
+    """Whether a `hex status --json` reply shows a dictation still in progress."""
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if (key in ('state', 'phase', 'status') and isinstance(value, str)
+                        and value.lower() in HEX_BUSY):
+                    return True
+                if walk(value):
+                    return True
+        elif isinstance(node, list):
+            return any(walk(v) for v in node)
+        return False
+    try:
+        return walk(json.loads(status_json))
+    except ValueError:
+        return False
+
+
+def hex_status():
+    try:
+        return subprocess.run(['hex', 'status', '--json'], capture_output=True,
+                              text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def send(keyboard, status=hex_status, sleep=time.sleep):
+    """Press Enter once Hex has finished transcribing and pasting."""
+    if keyboard is None:
+        log('cannot send: no virtual keyboard (see the start-up log)')
+        return
+    end = time.monotonic() + SEND_WAIT
+    reply = status()
+    if not send.logged:                     # the reply's shape, for diagnosis
+        log(f'hex status --json: {" ".join(reply.split())[:2000]}')
+        send.logged = True
+    while hex_busy(reply) and time.monotonic() < end:
+        sleep(0.1)
+        reply = status()
+    sleep(0.15)                             # let the paste land
+    keyboard.press_enter()
+    log('sent: pressed Enter')
+
+
+send.logged = False
+
+
+def hex_worker(jobs, keyboard):
+    """Run Hex commands one at a time, so a stop never overtakes its start
+    and Enter never overtakes the stop before it."""
     while True:
         action = jobs.get()
         try:
+            if action == 'send':
+                send(keyboard)
+                continue
             r = subprocess.run(['hex', 'dictation', action],
                                capture_output=True, text=True, timeout=30)
             out = (r.stdout + r.stderr).strip()
@@ -286,10 +383,12 @@ class Session:
         while True:
             if self.due is not None and time.monotonic() >= self.due:
                 self.try_claim()
+            self.ctl.tick()
             events, self.hid.events = self.hid.events, []
             for r in events:
                 self.on_report(r)
-            timeout = None if self.due is None else max(0.0, self.due - time.monotonic())
+            wakes = [t for t in (self.due, self.ctl.deadline()) if t is not None]
+            timeout = max(0.0, min(wakes) - time.monotonic()) + 0.01 if wakes else None
             fds = [self.hid.fd, self.kbd_fd, self.wake_fd]
             ready = select.select(fds, [], [], timeout)[0]
             if self.wake_fd in ready:
@@ -314,8 +413,13 @@ class Session:
 
 
 def run():
+    try:
+        keyboard = VirtualKeyboard.create()
+    except OSError as e:
+        keyboard = None
+        log(f'no virtual keyboard, so tapping Next cannot send: {e}')
     jobs = queue.Queue()
-    threading.Thread(target=hex_worker, args=(jobs,), daemon=True).start()
+    threading.Thread(target=hex_worker, args=(jobs, keyboard), daemon=True).start()
     ctl = Controller(jobs.put, notify)
     toggles = []
     wake_r, wake_w = os.pipe()
