@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install presenter-dictation for the current user: the script, a udev rule
-# that gives you the presenter's receiver and /dev/uinput (needs sudo), and a
-# systemd user service that starts with your session.
-# ./install.sh --uninstall removes all three again.
+# granting access to the Spotlight receiver and /dev/uinput (needs sudo), and
+# a systemd user service that starts with your session.
+# ./install.sh --uninstall removes all three.
 set -eu
 
 NAME=presenter-dictation
@@ -10,8 +10,8 @@ BIN="$HOME/.local/bin/$NAME"
 UNIT="$HOME/.config/systemd/user/$NAME.service"
 RULE=/etc/udev/rules.d/70-$NAME.rules
 
-# The person at the seat may read the Spotlight receiver (046d:c53e) and
-# create a virtual keyboard. Must sort before 73-seat-late.rules.
+# Let the user at the seat use the Spotlight receiver (046d:c53e) and
+# /dev/uinput. Must sort before 73-seat-late.rules.
 RULE_TEXT='# presenter-dictation: the Logitech Spotlight receiver and a virtual keyboard
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c53e", TAG+="uaccess"
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c53e", TAG+="uaccess"
@@ -29,7 +29,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-command -v hex >/dev/null || echo "warning: Hex (hex) is not installed; dictation needs it"
+command -v hex >/dev/null || echo "warning: hex not found; dictation needs Hex"
 
 install -Dm755 "$(dirname "$0")/$NAME.py" "$BIN"
 

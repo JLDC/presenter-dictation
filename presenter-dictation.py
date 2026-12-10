@@ -2,19 +2,19 @@
 """Use a Logitech Spotlight presenter as a push-to-talk button for Hex dictation.
 
 Slides mode (the default): the presenter works as usual.
-Dictation mode: hold Next to talk; tap Next to send (press Enter); triple-tap
-Next for hands-free and tap it again to stop; tap Back to cancel. Hold Back to
-switch modes.
+Dictation mode: hold Next to talk, tap Next to send (press Enter), triple-tap
+Next for hands-free (tap Next again to stop), or tap Back to cancel. Hold Back
+to switch modes.
 
   presenter-dictation run     the service (systemd user unit presenter-dictation)
   presenter-dictation toggle  switch modes from a keyboard shortcut or terminal
   presenter-dictation check   show what the presenter reports, for diagnosis
 
-The presenter reports a short press as an arrow key on its keyboard interface,
+The presenter reports a short press as an arrow key on its keyboard interface
 and a long press as a HID++ control that sends nothing unless software claims
-it. This claims Next-hold and Back-hold (HID++ 2.0 feature 0x1b04) to get real
-press and release events, and grabs the arrow keys only in dictation mode.
-Enter comes from a virtual keyboard (uinput), once Hex has finished pasting.
+it. The service claims Next-hold and Back-hold (HID++ 2.0 feature 0x1b04) for
+real press and release events, and grabs the arrow keys only in dictation mode.
+Enter comes from a virtual keyboard (uinput) once Hex has finished pasting.
 """
 import fcntl
 import glob
@@ -225,8 +225,8 @@ def grab(fd, on):
 def notify(dictation):
     if dictation:
         title = 'Presenter: dictation'
-        body = ('Hold Next to talk, tap Next to send. Triple-tap Next for hands-free, '
-                'tap again to stop. Tap Back to cancel. Hold Back for slides.')
+        body = ('Hold Next to talk. Tap Next to send. Triple-tap Next for hands-free '
+                '(tap again to stop). Tap Back to cancel. Hold Back for slides.')
     else:
         title, body = 'Presenter: slides', 'Next and Back change slides. Hold Back for dictation.'
     try:
@@ -476,14 +476,14 @@ def check():
     try:
         hid = Hidpp(os.open(hid_path, os.O_RDWR))
     except OSError as e:
-        print(f'cannot open the receiver: {e}')
+        print(f'cannot open receiver: {e}')
         return 1
     try:
         major, minor = hid.request(0x00, 1, b'\0\0\x5a', short=True)[:2]
-        print(f'presenter answers:   HID++ {major}.{minor}')
+        print(f'presenter protocol:  HID++ {major}.{minor}')
         fi = hid.request(0x00, 0, struct.pack('>H', REPROG))[0]
         if not fi:
-            print('presenter lacks HID++ feature 0x1b04, so holds cannot be claimed')
+            print('presenter does not support HID++ feature 0x1b04, so holds cannot be claimed')
             return 1
         count = hid.request(fi, 0)[0]
         print(f'controls (feature 0x1b04 at index {fi}):')
@@ -492,7 +492,7 @@ def check():
             kind = 'divertable' if flags & 0x20 else 'fixed'
             print(f'  {cid:#06x}  task {task:#06x}  {kind:<10}  {CONTROL_NAMES.get(cid, "")}')
     except HidppError as e:
-        print(f'presenter did not answer ({e}). Press a button to wake it, then run this again.')
+        print(f'presenter did not respond ({e}). Press a button to wake it, then run this again.')
         return 1
     return 0
 
