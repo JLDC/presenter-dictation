@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Use a Logitech Spotlight presenter as a push-to-talk button for Hex dictation.
 
 Slides mode (the default): the presenter works as usual.

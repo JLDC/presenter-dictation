@@ -1,5 +1,7 @@
-"""Tests for presenter-dictation, against a simulated presenter (no hardware needed)."""
-import importlib.machinery
+"""Tests for presenter-dictation against a simulated presenter (no hardware needed).
+
+Run with: python3 -m unittest
+"""
 import importlib.util
 import os
 import socket
@@ -9,11 +11,10 @@ import time
 import unittest
 from pathlib import Path
 
-_path = str(Path(__file__).with_name('presenter-dictation'))
-_loader = importlib.machinery.SourceFileLoader('pd', _path)
-_spec = importlib.util.spec_from_loader('pd', _loader)
+_spec = importlib.util.spec_from_file_location(
+    'pd', Path(__file__).with_name('presenter-dictation.py'))
 pd = importlib.util.module_from_spec(_spec)
-_loader.exec_module(pd)
+_spec.loader.exec_module(pd)
 pd.log = lambda msg: None
 
 FI = 7  # feature index the fake presenter gives 0x1b04
